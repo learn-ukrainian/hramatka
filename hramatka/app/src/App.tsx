@@ -369,7 +369,8 @@ export default function TeacherApp() {
   // Navigations numbered at or below `floor` can no longer commit.
   const navRef = useRef({ issued: 0, floor: 0 });
   const [currentLessonId, setCurrentLessonId] = useState<string | null>(null);
-  const [pendingPrintLessonId, setPendingPrintLessonId] = useState<string | null>(null);
+  const pendingPrintLessonIdRef = useRef<string | null>(null);
+  const [printVariant, setPrintVariant] = useState<'teacher' | 'student' | null>(null);
   // The one bake status loop; its token is replaced on every start and stop.
   const pollRef = useRef<{ visit: Visit } | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -392,7 +393,8 @@ export default function TeacherApp() {
   const leaveScreen = useCallback((newScope: 'owner' | 'session' | null = null) => {
     navRef.current.floor = navRef.current.issued;
     clearPoll();
-    setPendingPrintLessonId(null);
+    pendingPrintLessonIdRef.current = null;
+    setPrintVariant(null);
     const { scope } = visitRef.current;
     if (!newScope && visitRef.current.lessonId === null) return;
     visitRef.current = offLessonVisit(
@@ -407,7 +409,11 @@ export default function TeacherApp() {
   const { t, lang, toggleLang, resetLang } = useT();
 
   const [session, setSession] = useState<Session | null>(null);
-  const [lessonOwners, setLessonOwners] = useState<LessonOwner[]>([]);
+  const [lessonOwnersState, setLessonOwnersState] = useState<{ teacherId: string; owners: LessonOwner[] } | null>(null);
+  const lessonOwners =
+    session?.role === 'admin' && lessonOwnersState?.teacherId === session.teacher.id
+      ? lessonOwnersState.owners
+      : [];
   const [selectedOwnerId, setSelectedOwnerId] = useState<string | null>(null);
   const [csrf, setCsrf] = useState<string | null>(null); // kept in memory only
   const [loading, setLoading] = useState(false);
@@ -417,7 +423,17 @@ export default function TeacherApp() {
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [recoveryCodesCopyStatus, setRecoveryCodesCopyStatus] = useState<'ok' | 'fail' | null>(null);
   const [recoveryCodeInput, setRecoveryCodeInput] = useState('');
-  const [googleOptions, setGoogleOptions] = useState<GoogleSignInOptions | null>(null);
+  const [fetchedGoogleOptions, setFetchedGoogleOptions] = useState<{
+    teacherId: string | null;
+    options: GoogleSignInOptions | null;
+  } | null>(null);
+  const currentTeacherId = session?.teacher.id ?? null;
+  const googleOptions =
+    session?.google_linked
+      ? null
+      : fetchedGoogleOptions?.teacherId === currentTeacherId
+        ? fetchedGoogleOptions.options
+        : null;
 
   // Paste form state (level fixed B1)
   const [pasteText, setPasteText] = useState('');
@@ -432,7 +448,7 @@ export default function TeacherApp() {
   const [lesson, setLesson] = useState<LessonResource | null>(null);
   const [catalog, setCatalog] = useState<LessonCatalogItem[]>([]);
   const [bakeStatus, setBakeStatus] = useState<BakeCard | null>(null);
-  const [bakeElapsedMs, setBakeElapsedMs] = useState(0);
+  const [bakeClock, setBakeClock] = useState<{ startedAt: string; elapsedMs: number } | null>(null);
 
   // Per-lesson local acks (until server confirms)
   const [localAcks, setLocalAcks] = useState<string[]>([]);
@@ -463,7 +479,6 @@ export default function TeacherApp() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [restoredTextNotice, setRestoredTextNotice] = useState(false);
   const [anchorOpen, setAnchorOpen] = useState(false);
-  const [printVariant, setPrintVariant] = useState<'teacher' | 'student' | null>(null);
   const [conductStudentPreview, setConductStudentPreview] = useState(false);
 
   const lessonApiFetch = useCallback((path: string, init?: RequestInit): Promise<Response> => {
@@ -493,6 +508,8 @@ export default function TeacherApp() {
     setModelUnavailableMessage(null);
     setLesson(null);
     setCatalog([]);
+    setLessonOwnersState(null);
+    setFetchedGoogleOptions(null);
     setBakeStatus(null);
     setLocalAcks([]);
     setShowAnswers(true);
@@ -500,7 +517,7 @@ export default function TeacherApp() {
     setRestoredTextNotice(false);
     setAnchorOpen(false);
     setPrintVariant(null);
-    setBakeElapsedMs(0);
+    setBakeClock(null);
     resetLang(); // #106 boundary: UI language back to default UA + clear persisted choice
     setClipboardNotice(null);
     setRecoveryCodes(null);
@@ -625,15 +642,18 @@ export default function TeacherApp() {
   }, [handleApiError, lessonApiFetch, sessionReady]);
 
   useEffect(() => {
-    if (session?.role !== 'admin') {
-      setLessonOwners([]);
-      return;
-    }
+    if (session?.role !== 'admin') return;
+    const teacherId = session.teacher.id;
     let cancelled = false;
     void apiFetch('/api/lesson-owners').then(async (response) => {
       if (!response.ok || cancelled) return;
       const payload = await response.json();
-      if (!cancelled) setLessonOwners(Array.isArray(payload.owners) ? payload.owners : []);
+      if (!cancelled) {
+        setLessonOwnersState({
+          teacherId,
+          owners: Array.isArray(payload.owners) ? payload.owners : [],
+        });
+      }
     }).catch(() => undefined);
     return () => { cancelled = true; };
   }, [session?.role, session?.teacher.id]);
@@ -642,7 +662,9 @@ export default function TeacherApp() {
   // same-origin. The browser never stores that credential in a URL,
   // localStorage, sessionStorage, or React state.
   useEffect(() => {
+    if (session?.google_linked || initLoading) return undefined;
     let cancelled = false;
+    const teacherId = currentTeacherId;
     const loadOptions = async () => {
       try {
         const res = await apiFetch('/api/auth/google/options', {
@@ -650,7 +672,7 @@ export default function TeacherApp() {
           headers: csrf ? { 'X-CSRF-Token': csrf } : undefined,
         });
         if (!res.ok || cancelled) {
-          if (!cancelled) setGoogleOptions(null);
+          if (!cancelled) setFetchedGoogleOptions({ teacherId, options: null });
           return;
         }
         const payload = await res.json();
@@ -659,21 +681,19 @@ export default function TeacherApp() {
           || typeof payload?.nonce !== 'string'
           || typeof payload?.login_uri !== 'string'
         ) {
-          if (!cancelled) setGoogleOptions(null);
+          if (!cancelled) setFetchedGoogleOptions({ teacherId, options: null });
           return;
         }
-        if (!cancelled) setGoogleOptions(payload as GoogleSignInOptions);
+        if (!cancelled) {
+          setFetchedGoogleOptions({ teacherId, options: payload as GoogleSignInOptions });
+        }
       } catch {
-        if (!cancelled) setGoogleOptions(null);
+        if (!cancelled) setFetchedGoogleOptions({ teacherId, options: null });
       }
     };
-    if (session?.google_linked) {
-      setGoogleOptions(null);
-    } else if (!initLoading) {
-      void loadOptions();
-    }
+    void loadOptions();
     return () => { cancelled = true; };
-  }, [csrf, initLoading, session?.google_linked, session?.teacher.id]);
+  }, [csrf, currentTeacherId, initLoading, session?.google_linked]);
 
   useEffect(() => {
     const container = googleButtonRef.current;
@@ -1030,22 +1050,6 @@ export default function TeacherApp() {
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- mount-only session init; adding loadQualifiedModels/t would re-run init on language toggle
   }, []);
 
-  // #93 item 1: once the session is ready, a lesson route the browser shows (direct link,
-  // refresh, Back/Forward, sign-in) is opened unless that lesson is already the visit.
-  // Nothing is written before an open commits, so this cannot re-enter for a pending open;
-  // the cleanup cancels this navigation when the route or the screen changes first.
-  useEffect(() => {
-    if (!sessionReady || route.view !== 'lesson' || !route.lessonId) return undefined;
-    if (currentLessonId === route.lessonId) return undefined;
-    const nav = navRef.current; // one object for the component's lifetime
-    const n = ++nav.issued;
-    void goToLesson(n, route.lessonId, route.mode || 'review', { push: false });
-    return () => {
-      nav.floor = Math.max(nav.floor, n);
-    };
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- goToLesson is unmemoized; it reads only refs and the current render's request scope; depending on `route` restarts a read across equivalent history entries
-  }, [sessionReady, route, currentLessonId]);
-
   // #93 item 2: the catalog loads when the teacher enters a non-lesson view and when the
   // request scope (admin owner) changes; it is never refreshed from a lesson continuation.
   useEffect(() => {
@@ -1316,7 +1320,8 @@ export default function TeacherApp() {
     setLesson(null);
     setBakeStatus(null);
     setLocalAcks([]);
-    setPendingPrintLessonId(null);
+    pendingPrintLessonIdRef.current = null;
+    setPrintVariant(null);
     setError(null);
     // The student must receive the source text before the exercises; keep the
     // teacher's review view compact, but open the reading on the run surface.
@@ -1428,7 +1433,8 @@ export default function TeacherApp() {
       visitRef.current = { ...offLessonVisit(current.scope), lessonId: current.lessonId, mode: current.mode, revision: Number.POSITIVE_INFINITY };
       setLesson(null);
       setBakeStatus(null);
-      setPendingPrintLessonId(null);
+      pendingPrintLessonIdRef.current = null;
+      setPrintVariant(null);
       read.error();
     }
     return true;
@@ -1584,8 +1590,10 @@ export default function TeacherApp() {
       }
       const visit = enterScreen(n, id, mode, opts.push);
       if ('doc' in read) {
-        show(visit, { doc: read.doc });
-        if (opts.print) setPendingPrintLessonId(id);
+        if (show(visit, { doc: read.doc }) && opts.print) {
+          pendingPrintLessonIdRef.current = id;
+          setPrintVariant('teacher');
+        }
       } else {
         showStatus(visit, read.status);
       }
@@ -1593,6 +1601,22 @@ export default function TeacherApp() {
       setLoading(false);
     }
   };
+
+  // #93 item 1: once the session is ready, a lesson route the browser shows (direct link,
+  // refresh, Back/Forward, sign-in) is opened unless that lesson is already the visit.
+  // Nothing is written before an open commits, so this cannot re-enter for a pending open;
+  // the cleanup cancels this navigation when the route or the screen changes first.
+  useEffect(() => {
+    if (!sessionReady || route.view !== 'lesson' || !route.lessonId) return undefined;
+    if (currentLessonId === route.lessonId) return undefined;
+    const nav = navRef.current; // one object for the component's lifetime
+    const n = ++nav.issued;
+    void goToLesson(n, route.lessonId, route.mode || 'review', { push: false });
+    return () => {
+      nav.floor = Math.max(nav.floor, n);
+    };
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- goToLesson is unmemoized; it reads only refs and the current render's request scope; depending on `route` restarts a read across equivalent history entries
+  }, [sessionReady, route, currentLessonId]);
 
   /**
    * A re-read of the visit (Check now, a click on the current screen, a conflict reload).
@@ -1766,13 +1790,18 @@ export default function TeacherApp() {
     });
   };
 
-  // A list-row print action first loads the existing teacher lesson view, then
-  // invokes its established print path once its document is mounted.
+  // A list-row print action first loads the existing teacher lesson view with the
+  // teacher print variant already armed, then opens the print dialog once mounted.
   useEffect(() => {
-    if (!pendingPrintLessonId || lesson?.lesson_id !== pendingPrintLessonId) return;
-    setPendingPrintLessonId(null);
-    printLesson('teacher');
-  }, [pendingPrintLessonId, lesson?.lesson_id]);
+    if (!pendingPrintLessonIdRef.current || lesson?.lesson_id !== pendingPrintLessonIdRef.current) return undefined;
+    const frameId = requestAnimationFrame(() => {
+      if (pendingPrintLessonIdRef.current !== lesson?.lesson_id) return;
+      pendingPrintLessonIdRef.current = null;
+      window.print();
+      window.setTimeout(() => setPrintVariant(null), 500);
+    });
+    return () => cancelAnimationFrame(frameId);
+  }, [lesson]);
 
   // The print request belongs to its open: it is armed only when that open commits.
   const openLessonForPrint = (id: string) => {
@@ -1782,16 +1811,25 @@ export default function TeacherApp() {
   // Live elapsed clock while baking (honest wait — not a fake percent)
   const bakeRunning = bakeStatus?.status === 'baking';
   const bakeStartedAt = bakeStatus?.startedAt;
+  const bakeElapsedMs =
+    bakeRunning && bakeStartedAt && bakeClock?.startedAt === bakeStartedAt
+      ? bakeClock.elapsedMs
+      : 0;
   useEffect(() => {
-    if (!bakeRunning || !bakeStartedAt) {
-      setBakeElapsedMs(0);
-      return undefined;
-    }
+    if (!bakeRunning || !bakeStartedAt) return undefined;
     const started = new Date(bakeStartedAt).getTime();
-    const tick = () => setBakeElapsedMs(Math.max(0, Date.now() - started));
-    tick();
-    const id = window.setInterval(tick, 1000);
-    return () => clearInterval(id);
+    const tick = () => {
+      setBakeClock({
+        startedAt: bakeStartedAt,
+        elapsedMs: Number.isFinite(started) ? Math.max(0, Date.now() - started) : 0,
+      });
+    };
+    const initialId = window.setTimeout(tick, 0);
+    const intervalId = window.setInterval(tick, 1000);
+    return () => {
+      clearTimeout(initialId);
+      clearInterval(intervalId);
+    };
   }, [bakeRunning, bakeStartedAt]);
 
   const CLIENT_BAKE_STEP_KEYS = new Set<ChromeKey>([
