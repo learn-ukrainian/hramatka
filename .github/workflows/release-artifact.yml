@@ -60,6 +60,10 @@ jobs:
             # Delayed or replayed CI runs can select a commit from before the pin.
             runtime_root="$(mktemp -d "$RUNNER_TEMP/hramatka-runtime.XXXXXX")"
             cp --parents .python-version hramatka/app/package.json "$runtime_root"
+            # A release commit that pins its own npm must build with its own toolchain.
+            if git show "$RELEASE_SHA:hramatka/app/package.json" | jq -e '.devEngines.packageManager' > /dev/null; then
+              git show "$RELEASE_SHA:hramatka/app/package.json" > "$runtime_root/hramatka/app/package.json"
+            fi
           fi
           git checkout --detach "$RELEASE_SHA"
           echo "sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
