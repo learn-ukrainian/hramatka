@@ -22,10 +22,11 @@ concurrency:
 jobs:
   fleet-security:
     name: Fleet security
-    uses: agentic-machinery/machinery/.github/workflows/fleet-security.yml@12f0ce5664024b1680ec9ffbfa1a2c6a4b078705 # machinery#1110, #1114
+    uses: agentic-machinery/machinery/.github/workflows/fleet-security.yml@dbbe6af8156d0106ce4e81133afc755d6ba777b7 # machinery#2169
     permissions:
       contents: read
     with:
+      runs-on: '"ubuntu-24.04"'
       run-actionlint: true
       run-shellcheck: true
       shellcheck-paths: |
@@ -47,10 +48,11 @@ jobs:
   # never emit a misleading zero-finding licence receipt for Python.
   python-dependencies:
     name: Python dependencies
-    uses: agentic-machinery/machinery/.github/workflows/fleet-security.yml@12f0ce5664024b1680ec9ffbfa1a2c6a4b078705 # machinery#1110, #1114
+    uses: agentic-machinery/machinery/.github/workflows/fleet-security.yml@dbbe6af8156d0106ce4e81133afc755d6ba777b7 # machinery#2169
     permissions:
       contents: read
     with:
+      runs-on: '"ubuntu-24.04"'
       run-trivy-fs: true
       trivy-fs-targets: |
         uv.lock
