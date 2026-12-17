@@ -233,7 +233,7 @@ function useSimpleRouter(onLeave: () => void) {
         : r.view === 'settings'
           ? '#/settings'
           : '#/';
-    if (push) history.pushState(null, '', hash);
+    if (push && (window.location.hash || '#/') !== hash) history.pushState(null, '', hash);
     setRoute(r);
   }, [onLeave]);
 
@@ -341,6 +341,48 @@ const docFrom = async (res: Response): Promise<LessonResource> => {
   const value: unknown = await res.json();
   if (!usableDoc(value)) throw new TypeError('unusable lesson document');
   return value;
+};
+
+const regenStage = (s: ActivityRegenerationEntry['status']) => (s === 'queued' ? 0 : s === 'running' ? 1 : 2);
+const isOlderRegen = (cand: ActivityRegenerationEntry, known: ActivityRegenerationEntry) =>
+  cand.attempt < known.attempt || (cand.attempt === known.attempt && regenStage(cand.status) < regenStage(known.status));
+const isOlderTime = (cand: string, known: string) => {
+  const a = Date.parse(cand);
+  const b = Date.parse(known);
+  return Number.isFinite(a) && Number.isFinite(b) ? a < b : cand < known;
+};
+
+/** At equal aggregate revision, keep missing or fresher regeneration entries and feedback from `current`. */
+const mergeSameRevisionDoc = (current: LessonResource | null, incoming: LessonResource): LessonResource => {
+  if (!current || current.lesson_id !== incoming.lesson_id || current.revision !== incoming.revision) return incoming;
+  let mergedRegens = incoming.activity_regenerations;
+  const curRegens = current.activity_regenerations || [];
+  if (curRegens.length > 0) {
+    const incRegens = incoming.activity_regenerations || [];
+    const byId = new Map(curRegens.map((item) => [item.id, item]));
+    const incIds = new Set(incRegens.map((item) => item.id));
+    mergedRegens = [
+      ...curRegens.filter((item) => !incIds.has(item.id)),
+      ...incRegens.map((item) => {
+        const known = byId.get(item.id);
+        return known && isOlderRegen(item, known) ? known : item;
+      }),
+    ].sort((a, b) => (isOlderTime(a.created_at, b.created_at) ? 1 : isOlderTime(b.created_at, a.created_at) ? -1 : 0));
+  }
+  let mergedFeedback = incoming.activity_feedback;
+  if (current.activity_feedback && Object.keys(current.activity_feedback).length > 0) {
+    const next: NonNullable<LessonResource['activity_feedback']> = { ...(incoming.activity_feedback || {}) };
+    for (const [blockId, known] of Object.entries(current.activity_feedback)) {
+      const cand = Object.hasOwn(next, blockId) ? next[blockId] : undefined;
+      if (!cand || isOlderTime(cand.updated_at, known.updated_at)) next[blockId] = known;
+    }
+    mergedFeedback = next;
+  }
+  return {
+    ...incoming,
+    ...(mergedRegens !== undefined ? { activity_regenerations: mergedRegens } : {}),
+    ...(mergedFeedback !== undefined ? { activity_feedback: mergedFeedback } : {}),
+  };
 };
 
 /**
@@ -1352,7 +1394,7 @@ export default function TeacherApp() {
       visit.card = null;
       clearPoll();
       setBakeStatus(null);
-      setLesson(payload.doc);
+      setLesson((current) => mergeSameRevisionDoc(current, payload.doc));
       setLocalAcks(payload.doc.warning_acknowledgements || []);
       return true;
     }
@@ -1867,13 +1909,10 @@ export default function TeacherApp() {
   // or a later stage (queued, running, then succeeded or failed). An older entry that answers
   // last never replaces a newer one.
   const applyActivityRegeneration = useCallback((entry: ActivityRegenerationEntry) => {
-    const stage = (status: ActivityRegenerationEntry['status']) =>
-      status === 'queued' ? 0 : status === 'running' ? 1 : 2;
     setLesson((current) => {
       if (!current || current.lesson_id !== entry.lesson_id) return current;
       const known = current.activity_regenerations?.find((item) => item.id === entry.id);
-      if (known && (entry.attempt < known.attempt
-        || (entry.attempt === known.attempt && stage(entry.status) < stage(known.status)))) return current;
+      if (known && isOlderRegen(entry, known)) return current;
       return {
         ...current,
         activity_regenerations: [
@@ -1921,9 +1960,13 @@ export default function TeacherApp() {
 
   // A replacement is a separate durable job. Reloading the page reconstructs
   // this poll from `activity_regenerations`; the old block stays visible meanwhile.
-  const activeRegenerationId = activeActivityRegeneration?.id;
+  const polledLessonId =
+    route.view === 'lesson' && !!route.lessonId && currentLessonId === route.lessonId && lesson?.lesson_id === currentLessonId
+      ? lesson.lesson_id
+      : undefined;
+  const activeRegenerationId = polledLessonId ? activeActivityRegeneration?.id : undefined;
   useEffect(() => {
-    const lessonId = lesson?.lesson_id;
+    const lessonId = polledLessonId;
     if (!activeRegenerationId || !lessonId) return undefined;
     let cancelled = false;
     let timer: number | undefined;
@@ -1932,6 +1975,7 @@ export default function TeacherApp() {
       // (same lesson and job), so its results land only while that visit is current.
       const visit = visitRef.current;
       const owned = () => !cancelled && visitRef.current === visit && visit.lessonId === lessonId;
+      if (!owned()) return;
       try {
         const response = await lessonApiFetch(
           `/api/lessons/${lessonId}/regenerations/${activeRegenerationId}`,
@@ -1969,7 +2013,7 @@ export default function TeacherApp() {
       if (timer !== undefined) window.clearTimeout(timer);
     };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- endedSession and reconcileActivityRegeneration are unmemoized; they read only refs, state setters and handleApiError
-  }, [lesson?.lesson_id, activeRegenerationId, applyActivityRegeneration, handleApiError, lessonApiFetch]);
+  }, [polledLessonId, activeRegenerationId, applyActivityRegeneration, handleApiError, lessonApiFetch]);
 
   const reviewMutation = async (
     path: string,

@@ -1944,4 +1944,163 @@ describe('late results never move the teacher (D-STALENAV-A)', () => {
     await draft.release(errorResponse(404, { code: 'lesson_not_found', message: 'Урок не знайдено.' }));
     expect(screen.getByText('Урок не знайдено.')).toBeInTheDocument();
   });
+
+  it('F12 (#35): leaving a lesson stops its activity regeneration poll and sends no further server requests', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const running = { ...regenerationEntry('lesson-1', 'failed'), status: 'running' as const, failure_code: null, failure_message: null, completed_at: null };
+    const base = { ...doc('Урок', 1), activity_regenerations: [running] };
+    let regenPolls = 0;
+    serve((p, init) => {
+      if (p === '/api/lessons/lesson-1' && isGet(init)) return response(base);
+      if (p.includes('/regenerations/')) {
+        regenPolls += 1;
+        return response(running);
+      }
+      return undefined;
+    });
+    renderApp();
+    await screen.findByTestId('regeneration-active');
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(regenPolls).toBe(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Налаштування' }));
+    await screen.findByRole('heading', { name: 'Налаштування' });
+    const pollsAfterLeave = regenPolls;
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(regenPolls).toBe(pollsAfterLeave);
+  });
+
+  it('F19 (#38): a stale same-revision document read keeps a newer regeneration entry, retry attempt, and active poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const queued = {
+      ...regenerationEntry('lesson-1', 'failed'),
+      status: 'queued' as const,
+      attempt: 1,
+      failure_code: null,
+      failure_message: null,
+      completed_at: null,
+    };
+    const retried = { ...queued, attempt: 2, status: 'queued' as const };
+    const failed = { ...regenerationEntry('lesson-1', 'failed'), attempt: 1 };
+    const staleBeforeCreate = doc('Урок', 1);
+    const staleBeforeRetry = { ...doc('Урок', 1), activity_regenerations: [failed] };
+    const postRegen = held();
+    const getBeforeCreate = held();
+    const retryRegen = held();
+    const getBeforeRetry = held();
+    let lessonReads = 0;
+    let regenPolls = 0;
+    serve((p, init) => {
+      if (p === '/api/lessons/lesson-1' && isGet(init)) {
+        lessonReads += 1;
+        if (lessonReads === 1) return response(staleBeforeCreate);
+        if (lessonReads === 2) return getBeforeCreate.promise;
+        if (lessonReads === 3) return response(staleBeforeRetry);
+        return getBeforeRetry.promise;
+      }
+      if (p.endsWith('/blocks/block-1/regenerations') && init?.method === 'POST') return postRegen.promise;
+      if (p.endsWith(`/regenerations/${queued.id}/retry`) && init?.method === 'POST') return retryRegen.promise;
+      if (p.includes(`/regenerations/${queued.id}`)) {
+        regenPolls += 1;
+        return response(regenPolls === 1 ? failed : retried);
+      }
+      return undefined;
+    });
+    renderApp();
+
+    // Case 1: POST creates queued job, stale same-revision GET without the job arrives last.
+    fireEvent.click(await screen.findByText('Створити інший варіант'));
+    fireEvent.click(screen.getByText('Створити новий варіант'));
+    fireEvent.click(screen.getByRole('button', { name: 'Режим огляду' }));
+    await waitFor(() => expect(lessonReads).toBe(2));
+    await postRegen.release(response(queued));
+    expect(screen.getByTestId('regeneration-active')).toBeInTheDocument();
+    await getBeforeCreate.release(response(staleBeforeCreate));
+    expect(screen.getByTestId('regeneration-active')).toBeInTheDocument();
+
+    // Poll stays alive and transitions to failed (refetching lessonReads === 3).
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(regenPolls).toBe(1);
+    await screen.findByTestId('regeneration-failed');
+
+    // Case 2: Retry advances to attempt 2 queued, stale same-revision GET with attempt 1 failed arrives last.
+    fireEvent.click(document.querySelector('[data-action="regeneration-retry"]')!);
+    fireEvent.click(screen.getByRole('button', { name: 'Режим огляду' }));
+    await waitFor(() => expect(lessonReads).toBe(4));
+    await retryRegen.release(response(retried));
+    expect(screen.getByTestId('regeneration-active')).toBeInTheDocument();
+    await getBeforeRetry.release(response(staleBeforeRetry));
+    expect(screen.getByTestId('regeneration-active')).toBeInTheDocument();
+    const pollsBeforeRetryTick = regenPolls;
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(regenPolls).toBeGreaterThan(pollsBeforeRetryTick);
+  });
+
+  it('F18 (#38): a stale same-revision document read keeps missing or newer activity feedback', async () => {
+    const flaggedDoc = (
+      feedback?: Record<string, { verdict: 'good' | 'bad'; comment: string | null; updated_at: string }>,
+    ) => {
+      const base = doc('Урок з оцінкою', 1);
+      return {
+        ...base,
+        ...(feedback ? { activity_feedback: feedback } : {}),
+        lesson: {
+          ...base.lesson,
+          blocks: [{
+            ...base.lesson.blocks[0],
+            mark: 'warn' as const,
+            quality: 'engine_flagged' as const,
+            flag_reason_uk: 'Перевірте завдання.',
+            flagged_content_hash: 'd'.repeat(64),
+          }],
+        },
+      };
+    };
+    const emptySnapshot = flaggedDoc({});
+    const olderBadSnapshot = flaggedDoc({
+      'block-1': { verdict: 'bad', comment: null, updated_at: '2026-08-13T00:00:01Z' },
+    });
+    const newerGoodSnapshot = flaggedDoc({
+      'block-1': { verdict: 'good', comment: null, updated_at: '2026-08-13T00:00:05Z' },
+    });
+    const putFeedback1 = held();
+    const getStaleEmpty = held();
+    const putFeedback2 = held();
+    const getStaleOlder = held();
+    let lessonReads = 0;
+    let feedbackPuts = 0;
+    serve((p, init) => {
+      if (p === '/api/lessons/lesson-1' && isGet(init)) {
+        lessonReads += 1;
+        if (lessonReads === 1) return response(emptySnapshot);
+        if (lessonReads === 2) return getStaleEmpty.promise;
+        return getStaleOlder.promise;
+      }
+      if (p === '/api/lessons/lesson-1/blocks/block-1/feedback' && init?.method === 'PUT') {
+        feedbackPuts += 1;
+        return feedbackPuts === 1 ? putFeedback1.promise : putFeedback2.promise;
+      }
+      return undefined;
+    });
+    renderApp();
+
+    // Case 1: feedback saved (bad @ T1), stale same-revision GET with empty feedback arrives last.
+    fireEvent.click(await screen.findByText('Вправа погана'));
+    fireEvent.click(screen.getByRole('button', { name: 'Режим огляду' }));
+    await waitFor(() => expect(lessonReads).toBe(2));
+    await putFeedback1.release(response(olderBadSnapshot));
+    expect(screen.getByTestId('feedback-saved')).toHaveTextContent('Ви оцінили: вправа погана');
+    await getStaleEmpty.release(response(emptySnapshot));
+    expect(screen.getByTestId('feedback-saved')).toHaveTextContent('Ви оцінили: вправа погана');
+
+    // Case 2: feedback updated (good @ T2 > T1), stale same-revision GET with older bad @ T1 arrives last.
+    fireEvent.click(document.querySelector('[data-action="feedback-change"]')!);
+    fireEvent.click(document.querySelector('[data-action="feedback-good"]')!);
+    fireEvent.click(screen.getByRole('button', { name: 'Режим огляду' }));
+    await waitFor(() => expect(lessonReads).toBe(3));
+    await putFeedback2.release(response(newerGoodSnapshot));
+    expect(screen.getByTestId('feedback-saved')).toHaveTextContent('Ви оцінили: вправа добра');
+    await getStaleOlder.release(response(olderBadSnapshot));
+    expect(screen.getByTestId('feedback-saved')).toHaveTextContent('Ви оцінили: вправа добра');
+  });
 });

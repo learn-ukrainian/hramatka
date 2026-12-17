@@ -1,5 +1,5 @@
 import '@testing-library/jest-dom';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { LangProvider } from './LangProvider';
@@ -176,5 +176,48 @@ describe('teacher recovery-code sign-in (#324)', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Не вдалося увійти за кодом відновлення.');
     expect(screen.getByRole('alert')).not.toHaveTextContent('do not expose replay details');
+  });
+});
+
+describe('sign-out route history (#35)', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    sessionStorage.clear();
+    window.history.replaceState(null, '', '#/');
+  });
+
+  it('does not push a duplicate root route onto browser history when signing out from paste, and pushes root from non-root routes', async () => {
+    installAuthenticatedFetch();
+    const first = renderApp();
+    await screen.findByTestId('anchor-text-input');
+
+    // Navigate away and return via browser Back so a Forward entry exists at #/.
+    fireEvent.click(screen.getByRole('button', { name: 'Мої заняття' }));
+    await screen.findByRole('heading', { name: 'Мої заняття' });
+    expect(window.location.hash).toBe('#/lessons');
+    window.history.replaceState(null, '', '#/');
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    await screen.findByTestId('anchor-text-input');
+
+    const pushState = vi.spyOn(window.history, 'pushState');
+    fireEvent.click(screen.getByTestId('logout-btn'));
+    expect(await screen.findByTestId('sign-in-alternatives')).toBeInTheDocument();
+    expect(pushState).not.toHaveBeenCalled();
+    expect(window.location.hash).toBe('#/');
+    first.unmount();
+
+    // Signing out from a non-root route still pushes #/ so the old route is left.
+    window.history.replaceState(null, '', '#/lessons');
+    installAuthenticatedFetch();
+    renderApp();
+    await screen.findByRole('heading', { name: 'Мої заняття' });
+
+    const pushStateNonRoot = vi.spyOn(window.history, 'pushState');
+    fireEvent.click(screen.getByTestId('logout-btn'));
+    expect(await screen.findByTestId('sign-in-alternatives')).toBeInTheDocument();
+    expect(pushStateNonRoot).toHaveBeenCalledWith(null, '', '#/');
+    expect(window.location.hash).toBe('#/');
   });
 });
