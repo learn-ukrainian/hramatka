@@ -385,6 +385,16 @@ const mergeSameRevisionDoc = (current: LessonResource | null, incoming: LessonRe
   };
 };
 
+const withFailedRegeneration = (resource: LessonResource, entry: ActivityRegenerationEntry): LessonResource => {
+  const list = resource.activity_regenerations || [];
+  const existing = list.find((item) => item.id === entry.id);
+  if (existing && !isOlderRegen(existing, entry)) return resource;
+  return {
+    ...resource,
+    activity_regenerations: existing ? list.map((item) => (item.id === entry.id ? entry : item)) : [...list, entry],
+  };
+};
+
 /**
  * A 404 that proves the lesson is gone. On a lesson-level endpoint (the lesson, its status,
  * cancel, retry, accept, draft) every 404 is `lesson_not_found`; a block or regeneration
@@ -1354,14 +1364,21 @@ export default function TeacherApp() {
     const current = visitRef.current;
     if (current.lessonId === lessonId && current.mode === mode) return current;
     clearPoll();
-    const visit: Visit = { scope: current.scope, lessonId, mode, revision: 0, doc: false, card: null, ready: false };
+    const sameLessonDoc = current.lessonId === lessonId && current.doc;
+    const visit: Visit = {
+      scope: current.scope, lessonId, mode,
+      revision: sameLessonDoc ? current.revision : 0,
+      doc: sameLessonDoc, card: null, ready: sameLessonDoc,
+    };
     visitRef.current = visit;
     setCurrentLessonId(lessonId);
     // Until this visit's own payload arrives it shows nothing of the previous one; a print
     // request belongs to the open that armed it, which sets it again after this commit.
-    setLesson(null);
+    if (!sameLessonDoc) {
+      setLesson(null);
+      setLocalAcks([]);
+    }
     setBakeStatus(null);
-    setLocalAcks([]);
     pendingPrintLessonIdRef.current = null;
     setPrintVariant(null);
     setError(null);
@@ -1954,7 +1971,7 @@ export default function TeacherApp() {
     }
     const resource = await docFrom(resourceResponse);
     if (visitRef.current !== visit) return false;
-    show(visit, { doc: resource });
+    show(visit, { doc: entry.status === 'failed' ? withFailedRegeneration(resource, entry) : resource });
     return true;
   };
 
@@ -1974,7 +1991,7 @@ export default function TeacherApp() {
       // Each read belongs to the visit it starts in; a mode switch keeps this effect alive
       // (same lesson and job), so its results land only while that visit is current.
       const visit = visitRef.current;
-      const owned = () => !cancelled && visitRef.current === visit && visit.lessonId === lessonId;
+      const owned = () => !cancelled && visitRef.current === visit && visit.doc && visit.lessonId === lessonId;
       if (!owned()) return;
       try {
         const response = await lessonApiFetch(

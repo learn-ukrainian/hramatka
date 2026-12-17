@@ -2103,4 +2103,119 @@ describe('late results never move the teacher (D-STALENAV-A)', () => {
     await getStaleOlder.release(response(olderBadSnapshot));
     expect(screen.getByTestId('feedback-saved')).toHaveTextContent('Ви оцінили: вправа добра');
   });
+
+  it('F1 (#38): a Review -> Run mode switch with a stale same-revision snapshot keeps a newer regeneration, its poll, and newer feedback', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const flaggedDoc = (
+      feedback?: Record<string, { verdict: 'good' | 'bad'; comment: string | null; updated_at: string }>,
+    ) => {
+      const base = doc('Урок для перемикання', 1);
+      return {
+        ...base,
+        ...(feedback ? { activity_feedback: feedback } : {}),
+        lesson: {
+          ...base.lesson,
+          blocks: [{
+            ...base.lesson.blocks[0],
+            mark: 'warn' as const,
+            quality: 'engine_flagged' as const,
+            flag_reason_uk: 'Перевірте завдання.',
+            flagged_content_hash: 'e'.repeat(64),
+          }],
+        },
+      };
+    };
+    const queued = {
+      ...regenerationEntry('lesson-1', 'failed'),
+      status: 'queued' as const,
+      attempt: 1,
+      failure_code: null,
+      failure_message: null,
+      completed_at: null,
+    };
+    const staleSnapshot = flaggedDoc({});
+    const savedFeedback = flaggedDoc({
+      'block-1': { verdict: 'good', comment: null, updated_at: '2026-08-13T00:00:05Z' },
+    });
+    const runSwitchRead = held();
+    const postRegen = held();
+    let lessonReads = 0;
+    let regenPolls = 0;
+    serve((p, init) => {
+      if (p === '/api/lessons/lesson-1' && isGet(init)) {
+        lessonReads += 1;
+        if (lessonReads === 1) return response(staleSnapshot);
+        if (lessonReads === 2) return runSwitchRead.promise;
+        return response(staleSnapshot);
+      }
+      if (p === '/api/lessons/lesson-1/blocks/block-1/feedback' && init?.method === 'PUT') {
+        return response(savedFeedback);
+      }
+      if (p.endsWith('/blocks/block-1/regenerations') && init?.method === 'POST') return postRegen.promise;
+      if (p.includes(`/regenerations/${queued.id}`)) {
+        regenPolls += 1;
+        return response(queued);
+      }
+      return undefined;
+    });
+    renderApp();
+
+    // Save feedback, start a regeneration, and click Show as student while POST is pending.
+    fireEvent.click(await screen.findByText('Вправа добра'));
+    await screen.findByTestId('feedback-saved');
+    fireEvent.click(screen.getByText('Створити інший варіант'));
+    fireEvent.click(screen.getByText('Створити новий варіант'));
+    fireEvent.click(screen.getByTestId('enter-student-mode-btn'));
+    await waitFor(() => expect(lessonReads).toBe(2));
+
+    // POST updates Review first, then the stale same-revision Review -> Run GET commits.
+    await postRegen.release(response(queued));
+    expect(screen.getByTestId('regeneration-active')).toBeInTheDocument();
+    await runSwitchRead.release(response(staleSnapshot));
+    expect(screen.getByTestId('student-banner')).toBeInTheDocument();
+
+    // Poll stays alive in Run mode; returning to Review with a stale same-revision GET keeps both job and feedback.
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(regenPolls).toBe(1);
+    fireEvent.click(screen.getByTestId('teacher-return-btn'));
+    expect(await screen.findByTestId('regeneration-active')).toBeInTheDocument();
+    expect(screen.getByTestId('feedback-saved')).toHaveTextContent('Ви оцінили: вправа добра');
+  });
+
+  it('F2 (#38): a confirmed failed regeneration stops polling even when the reconciliation document omits it', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const running = {
+      ...regenerationEntry('lesson-1', 'failed'),
+      status: 'running' as const,
+      attempt: 2,
+      failure_code: null,
+      failure_message: null,
+      completed_at: null,
+    };
+    const failed = { ...regenerationEntry('lesson-1', 'failed'), attempt: 2 };
+    const initial = { ...doc('Урок з історією', 1), activity_regenerations: [running] };
+    const omittedFromWindow = { ...doc('Урок з історією', 1), activity_regenerations: [] };
+    let lessonReads = 0;
+    let regenPolls = 0;
+    serve((p, init) => {
+      if (p === '/api/lessons/lesson-1' && isGet(init)) {
+        lessonReads += 1;
+        return response(lessonReads === 1 ? initial : omittedFromWindow);
+      }
+      if (p.includes(`/regenerations/${running.id}`)) {
+        regenPolls += 1;
+        return response(failed);
+      }
+      return undefined;
+    });
+    renderApp();
+    await screen.findByTestId('regeneration-active');
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+
+    expect(await screen.findByTestId('regeneration-failed')).toBeInTheDocument();
+    expect(screen.queryByTestId('regeneration-active')).not.toBeInTheDocument();
+    const pollsAfterFail = regenPolls;
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(regenPolls).toBe(pollsAfterFail);
+  });
 });
